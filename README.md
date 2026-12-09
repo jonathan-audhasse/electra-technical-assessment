@@ -1,4 +1,4 @@
-# electra-load-management
+# Electra Load Management
 Technical assessment for Electra. It is the load management of an EV charging station: the "brain" that decides how much power every connector may deliver.
 
 ## Technical test description
