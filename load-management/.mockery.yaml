@@ -1,0 +1,36 @@
+# Top-level defaults config
+template: testify
+all: false
+# packages to generate the mock files
+pkgname: '{{.SrcPackageName}}'
+packages:
+
+  # =========================
+  # DOMAIN REPOSITORIES
+  # =========================
+  loadmanagement/internal/domain/repository:
+    config:
+      dir: internal/application/mocks/domain/repository
+      filename: '{{.InterfaceName | snakecase | lower }}.go'
+      pkgname: mocks_repo
+      all: true
+
+  # =========================
+  # DOMAIN SERVICES
+  # =========================
+  loadmanagement/internal/domain/services:
+    config:
+      dir: internal/application/mocks/domain/services
+      filename: '{{.InterfaceName | snakecase | lower }}.go'
+      pkgname: mocks_services
+      all: true
+
+  # =========================
+  # UNIT OF WORK
+  # =========================
+  loadmanagement/internal/application/transaction:
+    config:
+      dir: internal/application/mocks/transaction
+      filename: 'unit_of_work.go'
+      pkgname: mocks_uow
+      all: true

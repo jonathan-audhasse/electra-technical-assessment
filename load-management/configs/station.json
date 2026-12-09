@@ -1,0 +1,22 @@
+{
+  "id": "electra-demo",
+  "grid_capacity_kw": 400,
+  "chargers": [
+    {
+      "id": "charger-1",
+      "max_power_kw": 300,
+      "connectors": [
+        { "id": "c1", "max_power_kw": 300 },
+        { "id": "c2", "max_power_kw": 300 }
+      ]
+    },
+    {
+      "id": "charger-2",
+      "max_power_kw": 300,
+      "connectors": [
+        { "id": "c3", "max_power_kw": 300 },
+        { "id": "c4", "max_power_kw": 300 }
+      ]
+    }
+  ]
+}

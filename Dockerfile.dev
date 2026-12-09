@@ -1,0 +1,19 @@
+FROM golang:1.27.4-alpine
+
+# gcc + musl-dev + cgo: needed by the race detector (go test -race)
+RUN apk add zsh git curl make gcc musl-dev
+ENV CGO_ENABLED=1
+
+WORKDIR /electra
+
+COPY . /electra
+
+RUN go install golang.org/x/tools/cmd/goimports@latest && \
+    go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest && \
+    go install golang.org/x/tools/gopls@latest && \
+    go install github.com/go-delve/delve/cmd/dlv@latest && \
+    go install github.com/swaggo/swag/cmd/swag@v1.16.4 && \
+    go install github.com/vektra/mockery/v3@v3.9.2
+
+RUN cd load-management && go mod tidy
+CMD tail -f /dev/null

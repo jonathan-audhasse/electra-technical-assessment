@@ -1,0 +1,299 @@
+definitions:
+  handler.HTTPError:
+    properties:
+      code:
+        description: INVALID_REQUEST (400), NOT_FOUND (404), CONFLICT_ERROR (409),
+          INTERNAL_ERROR (500)
+        example: CONFLICT_ERROR
+        type: string
+      message:
+        example: 'connector already has an active session: "c1"'
+        type: string
+    type: object
+  handler.HealthResponse:
+    properties:
+      status:
+        example: ok
+        type: string
+    type: object
+  station.AvailabilityRequest:
+    properties:
+      available:
+        example: false
+        type: boolean
+    type: object
+  station.ConnectorResponse:
+    properties:
+      allocated_power_kw:
+        description: AllocatedPowerKW is the power the session may deliver right now.
+        example: 200
+        type: number
+      charger_id:
+        example: charger-1
+        type: string
+      connector_id:
+        example: c1
+        type: string
+      max_power_kw:
+        description: 'MaxPowerKW is the hardware limit: min(connector, charger).'
+        example: 300
+        type: number
+      requested_power_kw:
+        example: 300
+        type: number
+      session_id:
+        example: session-42
+        type: string
+      status:
+        enum:
+        - available
+        - charging
+        - unavailable
+        example: charging
+        type: string
+    type: object
+  station.StartSessionRequest:
+    properties:
+      requested_power_kw:
+        description: 'RequestedPowerKW is the effective demand: vehicle limit and
+          charging curve already applied.'
+        example: 300
+        minimum: 0
+        type: number
+      session_id:
+        description: SessionID is given by the charger; sending it again is a retry.
+        example: session-42
+        type: string
+    type: object
+  station.StationResponse:
+    properties:
+      available_power_kw:
+        description: AvailablePowerKW is the grid capacity not allocated yet.
+        example: 0
+        type: number
+      connectors:
+        items:
+          $ref: '#/definitions/station.ConnectorResponse'
+        type: array
+      grid_capacity_kw:
+        example: 400
+        type: number
+      station_id:
+        example: electra-demo
+        type: string
+      total_allocated_kw:
+        description: TotalAllocatedKW is the overall station load.
+        example: 400
+        type: number
+    type: object
+  station.UpdateDemandRequest:
+    properties:
+      requested_power_kw:
+        example: 40
+        minimum: 0
+        type: number
+    type: object
+info:
+  contact: {}
+paths:
+  /connectors/{id}:
+    get:
+      description: |-
+        The connector's status and the power its session may deliver right now. A charger
+        can poll it to learn that its allocation changed because of another session.
+      parameters:
+      - description: connector id
+        example: c1
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/station.ConnectorResponse'
+        "404":
+          description: unknown connector
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+      summary: Live state of one connector
+      tags:
+      - OPS
+  /connectors/{id}/availability:
+    put:
+      consumes:
+      - application/json
+      description: |-
+        available=false reports a fault: the connector's session is dropped so it cannot
+        hold phantom power, and new sessions are refused (409) until available=true.
+      parameters:
+      - description: connector id
+        example: c1
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: new availability
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/station.AvailabilityRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/station.ConnectorResponse'
+        "400":
+          description: invalid body
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+        "404":
+          description: unknown connector
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+      summary: Connector fault or recovery
+      tags:
+      - Charger events
+  /connectors/{id}/session:
+    delete:
+      description: |-
+        Ends the session; its power goes to the other sessions at once.
+        Idempotent: disconnecting an idle connector is not an error.
+      parameters:
+      - description: connector id
+        example: c1
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "204":
+          description: session ended
+        "404":
+          description: unknown connector
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+      summary: Vehicle disconnects
+      tags:
+      - Charger events
+    post:
+      consumes:
+      - application/json
+      description: |-
+        Starts a session on the connector and re-allocates every session at once.
+        The answer carries the power this connector may deliver. Sending the same session_id
+        again is a retry: it only refreshes the demand.
+      parameters:
+      - description: connector id
+        example: c1
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: session id and demand
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/station.StartSessionRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/station.ConnectorResponse'
+        "400":
+          description: 'invalid body: missing session_id, negative power, unknown
+            field'
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+        "404":
+          description: unknown connector
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+        "409":
+          description: connector unavailable or used by another session
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+      summary: Vehicle connects
+      tags:
+      - Charger events
+  /connectors/{id}/session/demand:
+    put:
+      consumes:
+      - application/json
+      description: |-
+        The vehicle asks for a different power (charging curve, taper near full SoC).
+        Every session is re-allocated at once: power freed here goes to the others.
+      parameters:
+      - description: connector id
+        example: c1
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: new demand
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/station.UpdateDemandRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/station.ConnectorResponse'
+        "400":
+          description: invalid body
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+        "404":
+          description: unknown connector or no active session
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+      summary: Vehicle demand changes
+      tags:
+      - Charger events
+  /health:
+    get:
+      description: Tells that the service is up and able to answer (used by the Docker
+        healthcheck).
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.HealthResponse'
+      summary: Health check
+      tags:
+      - Health
+  /station:
+    get:
+      description: |-
+        Every connector (status, requested and allocated power), the total allocated power
+        and the power still available on the grid. Used by Electra OPS.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/station.StationResponse'
+        "404":
+          description: station not configured
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+      summary: Live state of the station
+      tags:
+      - OPS
+swagger: "2.0"
