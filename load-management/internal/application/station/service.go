@@ -64,46 +64,40 @@ func logLayout(st models.Station) {
 	}
 }
 
-// StartSession registers a vehicle plugged into a connector.
-func (s *StationService) StartSession(ctx context.Context, connectorID string, req StartSessionRequest) (ConnectorResponse, error) {
-	log.Printf("[connect] connector=%s session=%s requested=%d kW", connectorID, req.SessionID, req.RequestedPowerKW)
-
+// StartSession registers a vehicle plugged into a connector (PUT on its
+// session). created is false when the charger sent the same session again: a
+// retry that only refreshes the demand.
+func (s *StationService) StartSession(ctx context.Context, connectorID string, req StartSessionRequest) (res ConnectorResponse, created bool, err error) {
 	if err := req.Validate(); err != nil {
 		log.Printf("[connect] rejected: connector=%s: error=%s", connectorID, err)
-		return ConnectorResponse{}, err
+		return ConnectorResponse{}, false, err
 	}
-	return s.update(ctx, "connect", connectorID, func(ch *models.Charger, c *models.Connector) error {
-		switch {
-		case !ch.Available || !c.Available:
-			return fmt.Errorf("%w: %q", models.ErrConnectorUnavailable, connectorID)
-		case c.Session != nil && c.Session.ID != req.SessionID:
-			return fmt.Errorf("%w: %q", models.ErrConnectorOccupied, connectorID)
-		case c.Session != nil: // same session sent twice (charger retry): just refresh the demand
-			log.Printf("[connect] session %s already on connector %s: treated as a retry", req.SessionID, connectorID)
-			c.Session.RequestedPowerKW = req.RequestedPowerKW
-			return nil
-		}
+	session := req.ToSessionModel()
+	log.Printf("[connect] connector=%s session=%s requested=%d kW", connectorID, session.ID, session.RequestedPowerKW)
 
-		c.Session = &models.Session{ID: req.SessionID, RequestedPowerKW: req.RequestedPowerKW}
-		return nil
+	res, err = s.update(ctx, "connect", connectorID, func(st *models.Station) error {
+		created, err = st.StartSession(connectorID, session)
+		if err == nil && !created {
+			log.Printf("[connect] session %s already on connector %s: treated as a retry", session.ID, connectorID)
+		}
+		return err
 	})
+	if err != nil {
+		return res, false, err // nothing was saved, so nothing was created
+	}
+	return res, created, nil
 }
 
 // UpdateDemand changes the power a vehicle asks for (charging curve, taper).
 func (s *StationService) UpdateDemand(ctx context.Context, connectorID string, req UpdateDemandRequest) (ConnectorResponse, error) {
-	log.Printf("[demand] connector=%s requested=%d kW", connectorID, req.RequestedPowerKW)
-
 	if err := req.Validate(); err != nil {
 		log.Printf("[demand] rejected: connector=%s: error=%s", connectorID, err)
 		return ConnectorResponse{}, err
 	}
-	return s.update(ctx, "demand", connectorID, func(ch *models.Charger, c *models.Connector) error {
-		if c.Session == nil {
-			return fmt.Errorf("%w: %q", models.ErrNoActiveSession, connectorID)
-		}
-		log.Printf("[demand] session %s: requested %d -> %d kW", c.Session.ID, c.Session.RequestedPowerKW, req.RequestedPowerKW)
-		c.Session.RequestedPowerKW = req.RequestedPowerKW
-		return nil
+	log.Printf("[demand] connector=%s requested=%d kW", connectorID, *req.RequestedPowerKW)
+
+	return s.update(ctx, "demand", connectorID, func(st *models.Station) error {
+		return st.UpdateDemand(connectorID, *req.RequestedPowerKW)
 	})
 }
 
@@ -112,13 +106,16 @@ func (s *StationService) UpdateDemand(ctx context.Context, connectorID string, r
 func (s *StationService) StopSession(ctx context.Context, connectorID string) error {
 	log.Printf("[disconnect] connector=%s", connectorID)
 
-	_, err := s.update(ctx, "disconnect", connectorID, func(ch *models.Charger, c *models.Connector) error {
-		if c.Session == nil {
+	_, err := s.update(ctx, "disconnect", connectorID, func(st *models.Station) error {
+		allocated, hadSession := st.Allocations()[connectorID]
+		if err := st.StopSession(connectorID); err != nil {
+			return err
+		}
+		if !hadSession {
 			log.Printf("[disconnect] connector %s has no session: nothing to do (idempotent)", connectorID)
 			return nil
 		}
-		log.Printf("[disconnect] session %s ended, it had %d kW", c.Session.ID, c.Session.AllocatedPowerKW)
-		c.Session = nil
+		log.Printf("[disconnect] session on connector %s ended, it had %d kW", connectorID, allocated)
 		return nil
 	})
 	return err
@@ -133,11 +130,13 @@ func (s *StationService) SetConnectorAvailability(ctx context.Context, connector
 	}
 	log.Printf("[availability] connector=%s available=%t", connectorID, *req.Available)
 
-	return s.update(ctx, "availability", connectorID, func(ch *models.Charger, c *models.Connector) error {
-		c.Available = *req.Available
-		if !c.Available && c.Session != nil {
-			log.Printf("[availability] connector %s faulted: session %s dropped, it had %d kW", connectorID, c.Session.ID, c.Session.AllocatedPowerKW)
-			c.Session = nil
+	return s.update(ctx, "availability", connectorID, func(st *models.Station) error {
+		allocated, hadSession := st.Allocations()[connectorID]
+		if err := st.SetConnectorAvailability(connectorID, *req.Available); err != nil {
+			return err
+		}
+		if !*req.Available && hadSession {
+			log.Printf("[availability] connector %s faulted: its session is dropped, it had %d kW", connectorID, allocated)
 		}
 		return nil
 	})
@@ -151,6 +150,16 @@ func (s *StationService) GetStation(ctx context.Context) (StationResponse, error
 		return StationResponse{}, err
 	}
 	return FromModelToStationResponse(st), nil
+}
+
+// ListConnectors returns the live state of every connector, in station order.
+func (s *StationService) ListConnectors(ctx context.Context) ([]ConnectorResponse, error) {
+	st, err := s.repo.Get(ctx)
+	if err != nil {
+		log.Printf("failed to list connectors: error=%s", err)
+		return nil, err
+	}
+	return FromModelToStationResponse(st).Connectors, nil
 }
 
 // GetConnector returns the live state of one connector (its allocation).
@@ -168,15 +177,16 @@ func (s *StationService) GetConnector(ctx context.Context, connectorID string) (
 	return FromModelToConnectorResponse(*ch, *c), nil
 }
 
-// update applies a change to one connector, reallocates the whole station and
-// saves it, in a single unit of work. Nothing is saved if the change fails.
+// update applies an event to the station, reallocates every session and saves
+// the station, in a single unit of work. Nothing is saved if the event fails.
+// It returns the new state of the event's connector.
 //
 // event only labels the logs (connect, demand, disconnect, availability).
 func (s *StationService) update(
 	ctx context.Context,
 	event string,
 	connectorID string,
-	change func(ch *models.Charger, c *models.Connector) error,
+	apply func(st *models.Station) error,
 ) (ConnectorResponse, error) {
 	start := time.Now()
 	var res ConnectorResponse
@@ -185,14 +195,11 @@ func (s *StationService) update(
 		if err != nil {
 			return err
 		}
-		ch, c, err := st.FindConnector(connectorID)
-		if err != nil {
+		if err := apply(&st); err != nil {
 			return err
 		}
-		if err := change(ch, c); err != nil {
-			return err
-		}
-		s.allocate(&st)
+		s.reallocate(&st)
+		ch, c, _ := st.FindConnector(connectorID) // found by apply
 		res = FromModelToConnectorResponse(*ch, *c)
 		return s.repo.Save(ctx, st)
 	})
@@ -206,25 +213,28 @@ func (s *StationService) update(
 	return res, nil
 }
 
-// allocate writes the allocator's result into every session, and logs every
-// session whose power changed (the rebalancing) and the resulting station load.
-func (s *StationService) allocate(st *models.Station) {
-	allocation := s.allocator.Allocate(*st)
+// reallocate runs the allocator over the whole station, writes the result into
+// every session, and logs the sessions whose power changed and the station load.
+func (s *StationService) reallocate(st *models.Station) {
+	before := st.Allocations()
+	st.ApplyAllocation(s.allocator.Allocate(*st))
+	logAllocation(*st, before)
+}
 
+// logAllocation logs every session whose power changed since before, then the
+// resulting station load.
+func logAllocation(st models.Station, before map[string]int) {
 	total, sessions := 0, 0
-	for i := range st.Chargers {
-		for j := range st.Chargers[i].Connectors {
-			c := &st.Chargers[i].Connectors[j]
+	for _, ch := range st.Chargers {
+		for _, c := range ch.Connectors {
 			if c.Session == nil {
 				continue
 			}
-			before, after := c.Session.AllocatedPowerKW, allocation[c.ID]
-			if before != after {
+			if after := c.Session.AllocatedPowerKW; after != before[c.ID] {
 				log.Printf("  allocation changed: connector=%s session=%s %d -> %d kW (requested %d kW)",
-					c.ID, c.Session.ID, before, after, c.Session.RequestedPowerKW)
+					c.ID, c.Session.ID, before[c.ID], after, c.Session.RequestedPowerKW)
 			}
-			c.Session.AllocatedPowerKW = after
-			total += after
+			total += c.Session.AllocatedPowerKW
 			sessions++
 		}
 	}

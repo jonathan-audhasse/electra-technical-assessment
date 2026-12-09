@@ -15,7 +15,82 @@ const docTemplate = `{
     "host": "{{.Host}}",
     "basePath": "{{.BasePath}}",
     "paths": {
-        "/connectors/{id}": {
+        "/health": {
+            "get": {
+                "description": "Tells that the service is up and able to answer (used by the Docker healthcheck).",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Health"
+                ],
+                "summary": "Health check",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/handler.HealthResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/station": {
+            "get": {
+                "description": "Every connector (status, requested and allocated power), the total allocated power\nand the power still available on the grid. Used by Electra OPS.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "OPS"
+                ],
+                "summary": "Live state of the station",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/station.StationResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "station not configured",
+                        "schema": {
+                            "$ref": "#/definitions/handler.HTTPError"
+                        }
+                    }
+                }
+            }
+        },
+        "/station/connectors": {
+            "get": {
+                "description": "Every connector of the station, in station order (chargers, then connectors):\nstatus, requested and allocated power.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "OPS"
+                ],
+                "summary": "Live state of every connector",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/station.ConnectorResponse"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "station not configured",
+                        "schema": {
+                            "$ref": "#/definitions/handler.HTTPError"
+                        }
+                    }
+                }
+            }
+        },
+        "/station/connectors/{id}": {
             "get": {
                 "description": "The connector's status and the power its session may deliver right now. A charger\ncan poll it to learn that its allocation changed because of another session.",
                 "produces": [
@@ -49,10 +124,8 @@ const docTemplate = `{
                         }
                     }
                 }
-            }
-        },
-        "/connectors/{id}/availability": {
-            "put": {
+            },
+            "patch": {
                 "description": "available=false reports a fault: the connector's session is dropped so it cannot\nhold phantom power, and new sessions are refused (409) until available=true.",
                 "consumes": [
                     "application/json"
@@ -105,9 +178,9 @@ const docTemplate = `{
                 }
             }
         },
-        "/connectors/{id}/session": {
-            "post": {
-                "description": "Starts a session on the connector and re-allocates every session at once.\nThe answer carries the power this connector may deliver. Sending the same session_id\nagain is a retry: it only refreshes the demand.",
+        "/station/connectors/{id}/session": {
+            "put": {
+                "description": "Puts the session on the connector and re-allocates every session at once.\nThe answer carries the power this connector may deliver. Idempotent: sending the\nsame session_id again is a retry that only refreshes the demand (200).",
                 "consumes": [
                     "application/json"
                 ],
@@ -138,14 +211,20 @@ const docTemplate = `{
                     }
                 ],
                 "responses": {
+                    "200": {
+                        "description": "same session sent again: demand refreshed",
+                        "schema": {
+                            "$ref": "#/definitions/station.ConnectorResponse"
+                        }
+                    },
                     "201": {
-                        "description": "Created",
+                        "description": "session created",
                         "schema": {
                             "$ref": "#/definitions/station.ConnectorResponse"
                         }
                     },
                     "400": {
-                        "description": "invalid body: missing session_id, negative power, unknown field",
+                        "description": "invalid body: missing field, negative power, unknown field",
                         "schema": {
                             "$ref": "#/definitions/handler.HTTPError"
                         }
@@ -191,10 +270,8 @@ const docTemplate = `{
                         }
                     }
                 }
-            }
-        },
-        "/connectors/{id}/session/demand": {
-            "put": {
+            },
+            "patch": {
                 "description": "The vehicle asks for a different power (charging curve, taper near full SoC).\nEvery session is re-allocated at once: power freed here goes to the others.",
                 "consumes": [
                     "application/json"
@@ -233,59 +310,13 @@ const docTemplate = `{
                         }
                     },
                     "400": {
-                        "description": "invalid body",
+                        "description": "invalid body: missing field, negative power, unknown field",
                         "schema": {
                             "$ref": "#/definitions/handler.HTTPError"
                         }
                     },
                     "404": {
                         "description": "unknown connector or no active session",
-                        "schema": {
-                            "$ref": "#/definitions/handler.HTTPError"
-                        }
-                    }
-                }
-            }
-        },
-        "/health": {
-            "get": {
-                "description": "Tells that the service is up and able to answer (used by the Docker healthcheck).",
-                "produces": [
-                    "application/json"
-                ],
-                "tags": [
-                    "Health"
-                ],
-                "summary": "Health check",
-                "responses": {
-                    "200": {
-                        "description": "OK",
-                        "schema": {
-                            "$ref": "#/definitions/handler.HealthResponse"
-                        }
-                    }
-                }
-            }
-        },
-        "/station": {
-            "get": {
-                "description": "Every connector (status, requested and allocated power), the total allocated power\nand the power still available on the grid. Used by Electra OPS.",
-                "produces": [
-                    "application/json"
-                ],
-                "tags": [
-                    "OPS"
-                ],
-                "summary": "Live state of the station",
-                "responses": {
-                    "200": {
-                        "description": "OK",
-                        "schema": {
-                            "$ref": "#/definitions/station.StationResponse"
-                        }
-                    },
-                    "404": {
-                        "description": "station not configured",
                         "schema": {
                             "$ref": "#/definitions/handler.HTTPError"
                         }

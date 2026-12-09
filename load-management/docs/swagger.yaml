@@ -104,7 +104,61 @@ info:
   title: Load Management API
   version: "1.0"
 paths:
-  /connectors/{id}:
+  /health:
+    get:
+      description: Tells that the service is up and able to answer (used by the Docker
+        healthcheck).
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handler.HealthResponse'
+      summary: Health check
+      tags:
+      - Health
+  /station:
+    get:
+      description: |-
+        Every connector (status, requested and allocated power), the total allocated power
+        and the power still available on the grid. Used by Electra OPS.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/station.StationResponse'
+        "404":
+          description: station not configured
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+      summary: Live state of the station
+      tags:
+      - OPS
+  /station/connectors:
+    get:
+      description: |-
+        Every connector of the station, in station order (chargers, then connectors):
+        status, requested and allocated power.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/station.ConnectorResponse'
+            type: array
+        "404":
+          description: station not configured
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+      summary: Live state of every connector
+      tags:
+      - OPS
+  /station/connectors/{id}:
     get:
       description: |-
         The connector's status and the power its session may deliver right now. A charger
@@ -130,8 +184,7 @@ paths:
       summary: Live state of one connector
       tags:
       - OPS
-  /connectors/{id}/availability:
-    put:
+    patch:
       consumes:
       - application/json
       description: |-
@@ -168,7 +221,7 @@ paths:
       summary: Connector fault or recovery
       tags:
       - Charger events
-  /connectors/{id}/session:
+  /station/connectors/{id}/session:
     delete:
       description: |-
         Ends the session; its power goes to the other sessions at once.
@@ -190,51 +243,7 @@ paths:
       summary: Vehicle disconnects
       tags:
       - Charger events
-    post:
-      consumes:
-      - application/json
-      description: |-
-        Starts a session on the connector and re-allocates every session at once.
-        The answer carries the power this connector may deliver. Sending the same session_id
-        again is a retry: it only refreshes the demand.
-      parameters:
-      - description: connector id
-        example: c1
-        in: path
-        name: id
-        required: true
-        type: string
-      - description: session id and demand
-        in: body
-        name: body
-        required: true
-        schema:
-          $ref: '#/definitions/station.StartSessionRequest'
-      produces:
-      - application/json
-      responses:
-        "201":
-          description: Created
-          schema:
-            $ref: '#/definitions/station.ConnectorResponse'
-        "400":
-          description: 'invalid body: missing session_id, negative power, unknown
-            field'
-          schema:
-            $ref: '#/definitions/handler.HTTPError'
-        "404":
-          description: unknown connector
-          schema:
-            $ref: '#/definitions/handler.HTTPError'
-        "409":
-          description: connector unavailable or used by another session
-          schema:
-            $ref: '#/definitions/handler.HTTPError'
-      summary: Vehicle connects
-      tags:
-      - Charger events
-  /connectors/{id}/session/demand:
-    put:
+    patch:
       consumes:
       - application/json
       description: |-
@@ -261,7 +270,7 @@ paths:
           schema:
             $ref: '#/definitions/station.ConnectorResponse'
         "400":
-          description: invalid body
+          description: 'invalid body: missing field, negative power, unknown field'
           schema:
             $ref: '#/definitions/handler.HTTPError'
         "404":
@@ -271,39 +280,52 @@ paths:
       summary: Vehicle demand changes
       tags:
       - Charger events
-  /health:
-    get:
-      description: Tells that the service is up and able to answer (used by the Docker
-        healthcheck).
-      produces:
+    put:
+      consumes:
       - application/json
-      responses:
-        "200":
-          description: OK
-          schema:
-            $ref: '#/definitions/handler.HealthResponse'
-      summary: Health check
-      tags:
-      - Health
-  /station:
-    get:
       description: |-
-        Every connector (status, requested and allocated power), the total allocated power
-        and the power still available on the grid. Used by Electra OPS.
+        Puts the session on the connector and re-allocates every session at once.
+        The answer carries the power this connector may deliver. Idempotent: sending the
+        same session_id again is a retry that only refreshes the demand (200).
+      parameters:
+      - description: connector id
+        example: c1
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: session id and demand
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/station.StartSessionRequest'
       produces:
       - application/json
       responses:
         "200":
-          description: OK
+          description: 'same session sent again: demand refreshed'
           schema:
-            $ref: '#/definitions/station.StationResponse'
-        "404":
-          description: station not configured
+            $ref: '#/definitions/station.ConnectorResponse'
+        "201":
+          description: session created
+          schema:
+            $ref: '#/definitions/station.ConnectorResponse'
+        "400":
+          description: 'invalid body: missing field, negative power, unknown field'
           schema:
             $ref: '#/definitions/handler.HTTPError'
-      summary: Live state of the station
+        "404":
+          description: unknown connector
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+        "409":
+          description: connector unavailable or used by another session
+          schema:
+            $ref: '#/definitions/handler.HTTPError'
+      summary: Vehicle connects
       tags:
-      - OPS
+      - Charger events
 swagger: "2.0"
 tags:
 - description: Called by the chargers when something happens on a connector.

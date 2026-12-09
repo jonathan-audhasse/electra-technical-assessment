@@ -16,22 +16,13 @@ func TestStartSessionRequest_Validate(t *testing.T) {
 		req    station.StartSessionRequest
 		expMsg string // empty: valid
 	}{
-		{name: "valid", req: station.StartSessionRequest{SessionID: "s1", RequestedPowerKW: 300}},
-		{name: "valid: zero power (battery full)", req: station.StartSessionRequest{SessionID: "s1"}},
+		{name: "valid", req: station.StartSessionRequest{SessionID: "s1", RequestedPowerKW: new(300)}},
+		{name: "valid: zero power (battery full)", req: station.StartSessionRequest{SessionID: "s1", RequestedPowerKW: new(0)}},
+		{name: "valid: values are checked by the domain", req: station.StartSessionRequest{RequestedPowerKW: new(-1)}},
 		{
-			name:   "missing session id",
-			req:    station.StartSessionRequest{RequestedPowerKW: 300},
-			expMsg: "invalid request: session_id is required",
-		},
-		{
-			name:   "negative power",
-			req:    station.StartSessionRequest{SessionID: "s1", RequestedPowerKW: -1},
-			expMsg: "invalid request: requested_power_kw must be >= 0",
-		},
-		{
-			name:   "session id is checked before power",
-			req:    station.StartSessionRequest{RequestedPowerKW: -1},
-			expMsg: "invalid request: session_id is required",
+			name:   "missing requested power",
+			req:    station.StartSessionRequest{SessionID: "s1"},
+			expMsg: "invalid request: requested_power_kw is required",
 		},
 	}
 
@@ -48,18 +39,23 @@ func TestStartSessionRequest_Validate(t *testing.T) {
 	}
 }
 
+func TestStartSessionRequest_ToSessionModel(t *testing.T) {
+	req := station.StartSessionRequest{SessionID: "s1", RequestedPowerKW: new(120)}
+	assert.Equal(t, models.Session{ID: "s1", RequestedPowerKW: 120}, req.ToSessionModel())
+}
+
 func TestUpdateDemandRequest_Validate(t *testing.T) {
 	testCases := []struct {
 		name   string
 		req    station.UpdateDemandRequest
 		expMsg string // empty: valid
 	}{
-		{name: "valid", req: station.UpdateDemandRequest{RequestedPowerKW: 40}},
-		{name: "valid: zero power (battery full)", req: station.UpdateDemandRequest{}},
+		{name: "valid", req: station.UpdateDemandRequest{RequestedPowerKW: new(40)}},
+		{name: "valid: zero power (battery full)", req: station.UpdateDemandRequest{RequestedPowerKW: new(0)}},
 		{
-			name:   "negative power",
-			req:    station.UpdateDemandRequest{RequestedPowerKW: -5},
-			expMsg: "invalid request: requested_power_kw must be >= 0",
+			name:   "missing requested power (it would silently become 0 kW)",
+			req:    station.UpdateDemandRequest{},
+			expMsg: "invalid request: requested_power_kw is required",
 		},
 	}
 

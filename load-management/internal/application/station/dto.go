@@ -12,33 +12,50 @@ const (
 	StatusUnavailable = "unavailable"
 )
 
-// StartSessionRequest is sent by a charger when a vehicle connects.
+// StartSessionRequest is the session a charger puts on a connector when a
+// vehicle connects.
 type StartSessionRequest struct {
 	// SessionID is given by the charger; sending it again is a retry.
 	SessionID string `json:"session_id" example:"session-42"`
 	// RequestedPowerKW is the effective demand: vehicle limit and charging curve already applied.
-	RequestedPowerKW int `json:"requested_power_kw" example:"300" minimum:"0"`
+	RequestedPowerKW *int `json:"requested_power_kw" example:"300" minimum:"0"`
 }
 
+// Validate checks that every field is present. The values (session id, power)
+// are checked by the domain (see models.Session.Validate).
 func (r StartSessionRequest) Validate() error {
-	if r.SessionID == "" {
-		return fmt.Errorf("%w: session_id is required", models.ErrInvalidRequest)
+	if r.RequestedPowerKW == nil {
+		return fmt.Errorf("%w: requested_power_kw is required", models.ErrInvalidRequest)
 	}
-	return validatePower(r.RequestedPowerKW)
+	return nil
 }
 
-// UpdateDemandRequest is sent by a charger when the vehicle's demand changes.
+// ToSessionModel parses the request to a new session. Call Validate first.
+func (r StartSessionRequest) ToSessionModel() models.Session {
+	return models.Session{ID: r.SessionID, RequestedPowerKW: *r.RequestedPowerKW}
+}
+
+// UpdateDemandRequest changes the power the vehicle of a session asks for.
 type UpdateDemandRequest struct {
-	RequestedPowerKW int `json:"requested_power_kw" example:"40" minimum:"0"`
+	RequestedPowerKW *int `json:"requested_power_kw" example:"40" minimum:"0"`
 }
 
-func (r UpdateDemandRequest) Validate() error { return validatePower(r.RequestedPowerKW) }
+// Validate checks that the requested power is present. Its value is checked by
+// the domain (see models.Station.UpdateDemand).
+func (r UpdateDemandRequest) Validate() error {
+	if r.RequestedPowerKW == nil {
+		return fmt.Errorf("%w: requested_power_kw is required", models.ErrInvalidRequest)
+	}
+	return nil
+}
 
 // AvailabilityRequest reports a connector fault (false) or recovery (true).
 type AvailabilityRequest struct {
 	Available *bool `json:"available" example:"false"`
 }
 
+// Validate checks that the availability is present: false is a value, not a
+// missing field.
 func (r AvailabilityRequest) Validate() error {
 	if r.Available == nil {
 		return fmt.Errorf("%w: available is required", models.ErrInvalidRequest)
@@ -102,11 +119,4 @@ func FromModelToStationResponse(st models.Station) StationResponse {
 	}
 	res.AvailablePowerKW = max(st.GridCapacityKW-res.TotalAllocatedKW, 0)
 	return res
-}
-
-func validatePower(kw int) error {
-	if !models.ValidPower(kw) {
-		return fmt.Errorf("%w: requested_power_kw must be >= 0", models.ErrInvalidRequest)
-	}
-	return nil
 }

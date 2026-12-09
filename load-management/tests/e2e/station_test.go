@@ -3,6 +3,7 @@ package e2e
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"testing"
@@ -31,7 +32,7 @@ func call(t *testing.T, method, path, body string) (int, map[string]any) {
 
 func expectAllocated(t *testing.T, connectorID string, want int) {
 	t.Helper()
-	code, body := call(t, "GET", "/connectors/"+connectorID, "")
+	code, body := call(t, "GET", "/station/connectors/"+connectorID, "")
 	if code != http.StatusOK {
 		t.Fatalf("GET connector %s: %d %v", connectorID, code, body)
 	}
@@ -43,8 +44,8 @@ func expectAllocated(t *testing.T, connectorID string, want int) {
 // disconnectAll leaves the shared station empty for the next test.
 func disconnectAll(t *testing.T) {
 	for _, id := range []string{"c1", "c2", "c3", "c4"} {
-		call(t, "PUT", "/connectors/"+id+"/availability", `{"available": true}`)
-		call(t, "DELETE", "/connectors/"+id+"/session", "")
+		call(t, "PATCH", "/station/connectors/"+id, `{"available": true}`)
+		call(t, "DELETE", "/station/connectors/"+id+"/session", "")
 	}
 }
 
@@ -78,23 +79,23 @@ func TestChargingScenario(t *testing.T) {
 	t.Cleanup(func() { disconnectAll(t) })
 	begin := time.Now()
 
-	code, body := call(t, "POST", "/connectors/c1/session", `{"session_id": "s1", "requested_power_kw": 300}`)
+	code, body := call(t, "PUT", "/station/connectors/c1/session", `{"session_id": "s1", "requested_power_kw": 300}`)
 	if code != http.StatusCreated || body["allocated_power_kw"].(float64) != 300 {
 		t.Fatalf("first vehicle: %d %v", code, body)
 	}
 
-	call(t, "POST", "/connectors/c3/session", `{"session_id": "s2", "requested_power_kw": 300}`)
+	call(t, "PUT", "/station/connectors/c3/session", `{"session_id": "s2", "requested_power_kw": 300}`)
 	expectAllocated(t, "c1", 200)
 	expectAllocated(t, "c3", 200)
 
-	call(t, "PUT", "/connectors/c3/session/demand", `{"requested_power_kw": 40}`)
+	call(t, "PATCH", "/station/connectors/c3/session", `{"requested_power_kw": 40}`)
 	expectAllocated(t, "c1", 300)
 	expectAllocated(t, "c3", 40)
 
-	if code, _ := call(t, "DELETE", "/connectors/c1/session", ""); code != http.StatusNoContent {
+	if code, _ := call(t, "DELETE", "/station/connectors/c1/session", ""); code != http.StatusNoContent {
 		t.Fatalf("disconnect: %d", code)
 	}
-	call(t, "PUT", "/connectors/c3/session/demand", `{"requested_power_kw": 300}`)
+	call(t, "PATCH", "/station/connectors/c3/session", `{"requested_power_kw": 300}`)
 	expectAllocated(t, "c3", 300)
 
 	if elapsed := time.Since(begin); elapsed > time.Second {
@@ -108,18 +109,66 @@ func TestChargingScenario(t *testing.T) {
 	}
 }
 
+// A charger may send the same connect event twice: the second one only
+// refreshes the demand (200), another session on the connector is a conflict.
+func TestStartSessionIsIdempotent(t *testing.T) {
+	t.Cleanup(func() { disconnectAll(t) })
+
+	if code, body := call(t, "PUT", "/station/connectors/c1/session", `{"session_id": "s1", "requested_power_kw": 300}`); code != http.StatusCreated {
+		t.Fatalf("connect: %d %v", code, body)
+	}
+	code, body := call(t, "PUT", "/station/connectors/c1/session", `{"session_id": "s1", "requested_power_kw": 100}`)
+	if code != http.StatusOK || body["requested_power_kw"].(float64) != 100 {
+		t.Fatalf("retry: %d %v, want 200 with the new demand", code, body)
+	}
+	if code, _ := call(t, "PUT", "/station/connectors/c1/session", `{"session_id": "s2", "requested_power_kw": 100}`); code != http.StatusConflict {
+		t.Fatalf("another session: %d, want 409", code)
+	}
+}
+
+func TestListConnectors(t *testing.T) {
+	t.Cleanup(func() { disconnectAll(t) })
+	call(t, "PUT", "/station/connectors/c3/session", `{"session_id": "s1", "requested_power_kw": 300}`)
+
+	res, err := http.Get(baseURL + "/station/connectors")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var connectors []struct {
+		ConnectorID      string `json:"connector_id"`
+		AllocatedPowerKW int    `json:"allocated_power_kw"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&connectors); err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("list: %d %v", res.StatusCode, err)
+	}
+
+	got := map[string]int{}
+	ids := []string{}
+	for _, c := range connectors {
+		got[c.ConnectorID] = c.AllocatedPowerKW
+		ids = append(ids, c.ConnectorID)
+	}
+	if want := []string{"c1", "c2", "c3", "c4"}; fmt.Sprint(ids) != fmt.Sprint(want) {
+		t.Fatalf("connectors %v, want %v in station order", ids, want)
+	}
+	if got["c3"] != 300 {
+		t.Fatalf("c3 allocated %d kW, want 300", got["c3"])
+	}
+}
+
 func TestFaultedConnector(t *testing.T) {
 	t.Cleanup(func() { disconnectAll(t) })
-	call(t, "POST", "/connectors/c1/session", `{"session_id": "s1", "requested_power_kw": 300}`)
-	call(t, "POST", "/connectors/c3/session", `{"session_id": "s2", "requested_power_kw": 300}`)
+	call(t, "PUT", "/station/connectors/c1/session", `{"session_id": "s1", "requested_power_kw": 300}`)
+	call(t, "PUT", "/station/connectors/c3/session", `{"session_id": "s2", "requested_power_kw": 300}`)
 
-	code, body := call(t, "PUT", "/connectors/c1/availability", `{"available": false}`)
+	code, body := call(t, "PATCH", "/station/connectors/c1", `{"available": false}`)
 	if code != http.StatusOK || body["status"] != "unavailable" {
 		t.Fatalf("fault: %d %v", code, body)
 	}
 	expectAllocated(t, "c3", 300)
 
-	if code, _ := call(t, "POST", "/connectors/c1/session", `{"session_id": "s3", "requested_power_kw": 10}`); code != http.StatusConflict {
+	if code, _ := call(t, "PUT", "/station/connectors/c1/session", `{"session_id": "s3", "requested_power_kw": 10}`); code != http.StatusConflict {
 		t.Fatalf("start on faulted connector: %d, want 409", code)
 	}
 }
@@ -130,13 +179,16 @@ func TestHTTPErrors(t *testing.T) {
 		name, method, path, body string
 		want                     int
 	}{
-		{"unknown connector", "POST", "/connectors/zzz/session", `{"session_id": "s", "requested_power_kw": 10}`, http.StatusNotFound},
-		{"negative power", "POST", "/connectors/c1/session", `{"session_id": "s", "requested_power_kw": -5}`, http.StatusBadRequest},
-		{"decimal power: only whole kW", "POST", "/connectors/c1/session", `{"session_id": "s", "requested_power_kw": 7.4}`, http.StatusBadRequest},
-		{"unknown field", "POST", "/connectors/c1/session", `{"session_id": "s", "request_power_kw": 5}`, http.StatusBadRequest},
-		{"malformed json", "POST", "/connectors/c1/session", `{`, http.StatusBadRequest},
-		{"demand without session", "PUT", "/connectors/c1/session/demand", `{"requested_power_kw": 5}`, http.StatusNotFound},
-		{"disconnect is idempotent", "DELETE", "/connectors/c1/session", "", http.StatusNoContent},
+		{"unknown connector", "PUT", "/station/connectors/zzz/session", `{"session_id": "s", "requested_power_kw": 10}`, http.StatusNotFound},
+		{"negative power", "PUT", "/station/connectors/c1/session", `{"session_id": "s", "requested_power_kw": -5}`, http.StatusBadRequest},
+		{"decimal power: only whole kW", "PUT", "/station/connectors/c1/session", `{"session_id": "s", "requested_power_kw": 7.4}`, http.StatusBadRequest},
+		{"unknown field", "PUT", "/station/connectors/c1/session", `{"session_id": "s", "request_power_kw": 5}`, http.StatusBadRequest},
+		{"missing requested power: would silently become 0 kW", "PUT", "/station/connectors/c1/session", `{"session_id": "s"}`, http.StatusBadRequest},
+		{"missing session id", "PUT", "/station/connectors/c1/session", `{"requested_power_kw": 5}`, http.StatusBadRequest},
+		{"missing availability", "PATCH", "/station/connectors/c1", `{}`, http.StatusBadRequest},
+		{"malformed json", "PUT", "/station/connectors/c1/session", `{`, http.StatusBadRequest},
+		{"demand without session", "PATCH", "/station/connectors/c1/session", `{"requested_power_kw": 5}`, http.StatusNotFound},
+		{"disconnect is idempotent", "DELETE", "/station/connectors/c1/session", "", http.StatusNoContent},
 		{"unknown route", "GET", "/nope", "", http.StatusNotFound},
 	}
 	for _, tc := range cases {

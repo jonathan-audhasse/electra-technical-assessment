@@ -132,10 +132,7 @@ func TestStationService_Configure(t *testing.T) {
 func TestStationService_StartSession(t *testing.T) {
 	ctx := context.Background()
 	mockErr := gofakeit.Error()
-	validReq := station.StartSessionRequest{SessionID: "s-new", RequestedPowerKW: 120}
-
-	faulted := newStation(nil)
-	faulted.Chargers[0].Connectors[0].Available = false
+	validReq := station.StartSessionRequest{SessionID: "s-new", RequestedPowerKW: new(120)}
 
 	testCases := []struct {
 		name        string
@@ -143,21 +140,16 @@ func TestStationService_StartSession(t *testing.T) {
 		req         station.StartSessionRequest
 		stored      *models.Station // nil: no repository call expected
 		getErr      error
-		allocation  map[string]int // nil: no allocation/save expected
+		allocation  map[string]int // nil: no allocation and no save expected
 		saveErr     error
 		expErr      error
+		expCreated  bool
 		expRes      station.ConnectorResponse
 	}{
 		{
-			name:        "missing session id",
+			name:        "missing requested power",
 			connectorID: "c1",
-			req:         station.StartSessionRequest{RequestedPowerKW: 10},
-			expErr:      models.ErrInvalidRequest,
-		},
-		{
-			name:        "negative power",
-			connectorID: "c1",
-			req:         station.StartSessionRequest{SessionID: "s", RequestedPowerKW: -1},
+			req:         station.StartSessionRequest{SessionID: "s"},
 			expErr:      models.ErrInvalidRequest,
 		},
 		{
@@ -169,21 +161,7 @@ func TestStationService_StartSession(t *testing.T) {
 			expErr:      mockErr,
 		},
 		{
-			name:        "unknown connector",
-			connectorID: "nope",
-			req:         validReq,
-			stored:      new(newStation(nil)),
-			expErr:      models.ErrConnectorNotFound,
-		},
-		{
-			name:        "unavailable connector",
-			connectorID: "c1",
-			req:         validReq,
-			stored:      &faulted,
-			expErr:      models.ErrConnectorUnavailable,
-		},
-		{
-			name:        "connector used by another session",
+			name:        "the domain refuses the session: nothing is allocated nor saved",
 			connectorID: "c1",
 			req:         validReq,
 			stored:      new(newStation(map[string]int{"c1": 50})),
@@ -199,22 +177,24 @@ func TestStationService_StartSession(t *testing.T) {
 			expErr:      mockErr,
 		},
 		{
-			name:        "succeed: the allocator's result is returned",
+			name:        "succeed: new session, the allocator's result is applied and returned",
 			connectorID: "c1",
 			req:         validReq,
 			stored:      new(newStation(nil)),
 			allocation:  map[string]int{"c1": 120},
+			expCreated:  true,
 			expRes: station.ConnectorResponse{
 				ChargerID: "ch1", ConnectorID: "c1", Status: station.StatusCharging, MaxPowerKW: 300,
 				SessionID: "s-new", RequestedPowerKW: 120, AllocatedPowerKW: 120,
 			},
 		},
 		{
-			name:        "succeed: same session sent twice is a retry that refreshes the demand",
+			name:        "succeed: same session sent again is a retry, not created",
 			connectorID: "c1",
-			req:         station.StartSessionRequest{SessionID: "s-c1", RequestedPowerKW: 80},
+			req:         station.StartSessionRequest{SessionID: "s-c1", RequestedPowerKW: new(80)},
 			stored:      new(newStation(map[string]int{"c1": 50})),
 			allocation:  map[string]int{"c1": 80},
+			expCreated:  false,
 			expRes: station.ConnectorResponse{
 				ChargerID: "ch1", ConnectorID: "c1", Status: station.StatusCharging, MaxPowerKW: 300,
 				SessionID: "s-c1", RequestedPowerKW: 80, AllocatedPowerKW: 80,
@@ -230,11 +210,18 @@ func TestStationService_StartSession(t *testing.T) {
 			}
 			if tc.allocation != nil {
 				m.allocator.EXPECT().Allocate(mock.AnythingOfType("models.Station")).Return(tc.allocation)
-				m.repo.EXPECT().Save(ctx, mock.AnythingOfType("models.Station")).Return(tc.saveErr)
+				m.repo.EXPECT().
+					Save(ctx, mock.AnythingOfType("models.Station")).
+					RunAndReturn(func(_ context.Context, st models.Station) error {
+						// the saved station holds the allocation
+						assert.Equal(t, tc.allocation, st.Allocations())
+						return tc.saveErr
+					})
 			}
 
-			res, err := srv.StartSession(ctx, tc.connectorID, tc.req)
+			res, created, err := srv.StartSession(ctx, tc.connectorID, tc.req)
 			require.ErrorIs(t, err, tc.expErr)
+			assert.Equal(t, tc.expCreated, created)
 			if tc.expErr == nil {
 				assert.Equal(t, tc.expRes, res)
 			}
@@ -245,17 +232,17 @@ func TestStationService_StartSession(t *testing.T) {
 func TestStationService_UpdateDemand(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("invalid power", func(t *testing.T) {
+	t.Run("missing requested power", func(t *testing.T) {
 		srv, _ := newService(t)
-		_, err := srv.UpdateDemand(ctx, "c1", station.UpdateDemandRequest{RequestedPowerKW: -5})
+		_, err := srv.UpdateDemand(ctx, "c1", station.UpdateDemandRequest{})
 		require.ErrorIs(t, err, models.ErrInvalidRequest)
 	})
 
-	t.Run("no active session", func(t *testing.T) {
+	t.Run("the domain refuses the demand: nothing is allocated nor saved", func(t *testing.T) {
 		srv, m := newService(t)
 		m.repo.EXPECT().Get(ctx).Return(newStation(nil), nil)
 
-		_, err := srv.UpdateDemand(ctx, "c1", station.UpdateDemandRequest{RequestedPowerKW: 10})
+		_, err := srv.UpdateDemand(ctx, "c1", station.UpdateDemandRequest{RequestedPowerKW: new(10)})
 		require.ErrorIs(t, err, models.ErrNoActiveSession)
 	})
 
@@ -273,11 +260,11 @@ func TestStationService_UpdateDemand(t *testing.T) {
 			Save(ctx, mock.AnythingOfType("models.Station")).
 			RunAndReturn(func(_ context.Context, st models.Station) error {
 				// the other session is reallocated too
-				assert.Equal(t, 260, connector(st, "c2").Session.AllocatedPowerKW)
+				assert.Equal(t, map[string]int{"c1": 40, "c2": 260}, st.Allocations())
 				return nil
 			})
 
-		res, err := srv.UpdateDemand(ctx, "c1", station.UpdateDemandRequest{RequestedPowerKW: 40})
+		res, err := srv.UpdateDemand(ctx, "c1", station.UpdateDemandRequest{RequestedPowerKW: new(40)})
 		require.NoError(t, err)
 		assert.Equal(t, 40, res.AllocatedPowerKW)
 	})
@@ -285,6 +272,13 @@ func TestStationService_UpdateDemand(t *testing.T) {
 
 func TestStationService_StopSession(t *testing.T) {
 	ctx := context.Background()
+
+	t.Run("unknown connector: nothing is allocated nor saved", func(t *testing.T) {
+		srv, m := newService(t)
+		m.repo.EXPECT().Get(ctx).Return(newStation(nil), nil)
+
+		require.ErrorIs(t, srv.StopSession(ctx, "nope"), models.ErrConnectorNotFound)
+	})
 
 	testCases := []struct {
 		name   string
@@ -320,22 +314,65 @@ func TestStationService_SetConnectorAvailability(t *testing.T) {
 		require.ErrorIs(t, err, models.ErrInvalidRequest)
 	})
 
-	t.Run("succeed: a fault drops the session so it holds no phantom power", func(t *testing.T) {
+	t.Run("unknown connector: nothing is allocated nor saved", func(t *testing.T) {
 		srv, m := newService(t)
-		m.repo.EXPECT().Get(ctx).Return(newStation(map[string]int{"c1": 300}), nil)
-		m.allocator.EXPECT().Allocate(mock.AnythingOfType("models.Station")).Return(map[string]int{})
-		m.repo.EXPECT().
-			Save(ctx, mock.AnythingOfType("models.Station")).
-			RunAndReturn(func(_ context.Context, st models.Station) error {
-				c := connector(st, "c1")
-				assert.False(t, c.Available)
-				assert.Nil(t, c.Session)
-				return nil
-			})
+		m.repo.EXPECT().Get(ctx).Return(newStation(nil), nil)
 
-		res, err := srv.SetConnectorAvailability(ctx, "c1", station.AvailabilityRequest{Available: new(false)})
+		_, err := srv.SetConnectorAvailability(ctx, "nope", station.AvailabilityRequest{Available: new(false)})
+		require.ErrorIs(t, err, models.ErrConnectorNotFound)
+	})
+
+	testCases := []struct {
+		name      string
+		available bool
+		expStatus string
+	}{
+		{"succeed: a fault drops the session so it holds no phantom power", false, station.StatusUnavailable},
+		{"succeed: a recovery keeps the session", true, station.StatusCharging},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, m := newService(t)
+			m.repo.EXPECT().Get(ctx).Return(newStation(map[string]int{"c1": 300}), nil)
+			m.allocator.EXPECT().Allocate(mock.AnythingOfType("models.Station")).Return(map[string]int{})
+			m.repo.EXPECT().
+				Save(ctx, mock.AnythingOfType("models.Station")).
+				RunAndReturn(func(_ context.Context, st models.Station) error {
+					c := connector(st, "c1")
+					assert.Equal(t, tc.available, c.Available)
+					assert.Equal(t, tc.available, c.Session != nil)
+					return nil
+				})
+
+			res, err := srv.SetConnectorAvailability(ctx, "c1", station.AvailabilityRequest{Available: new(tc.available)})
+			require.NoError(t, err)
+			assert.Equal(t, tc.expStatus, res.Status)
+		})
+	}
+}
+
+func TestStationService_ListConnectors(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("station not configured", func(t *testing.T) {
+		srv, m := newService(t)
+		m.repo.EXPECT().Get(ctx).Return(models.Station{}, models.ErrStationNotConfigured)
+
+		_, err := srv.ListConnectors(ctx)
+		require.ErrorIs(t, err, models.ErrStationNotConfigured)
+	})
+
+	t.Run("succeed: every connector in station order", func(t *testing.T) {
+		srv, m := newService(t)
+		m.repo.EXPECT().Get(ctx).Return(newStation(map[string]int{"c2": 100}), nil)
+
+		res, err := srv.ListConnectors(ctx)
 		require.NoError(t, err)
-		assert.Equal(t, station.StatusUnavailable, res.Status)
+		assert.Equal(t, []station.ConnectorResponse{
+			{ChargerID: "ch1", ConnectorID: "c1", Status: station.StatusAvailable, MaxPowerKW: 300},
+			{ChargerID: "ch1", ConnectorID: "c2", Status: station.StatusCharging, MaxPowerKW: 300, SessionID: "s-c2", RequestedPowerKW: 100},
+		}, res)
 	})
 }
 
