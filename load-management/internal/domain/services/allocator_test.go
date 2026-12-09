@@ -83,6 +83,13 @@ func TestMaxMinAllocator_Allocate(t *testing.T) {
 			},
 			// c1 capped at 20; 81 left for c3/c4 (same charger): 41 / 40
 			map[string]int{"c1": 20, "c3": 41, "c4": 40}},
+		{"one charger only: its two vehicles share its limit",
+			func(st *models.Station) {
+				st.Chargers = st.Chargers[:1]
+				plug(st, "c1", 300)
+				plug(st, "c2", 300)
+			},
+			map[string]int{"c1": 150, "c2": 150}},
 		{"zero grid gives nothing",
 			func(st *models.Station) { st.GridCapacityKW = 0; plug(st, "c1", 100) },
 			map[string]int{"c1": 0}},

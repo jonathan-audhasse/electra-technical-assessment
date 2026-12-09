@@ -93,6 +93,16 @@ I assume the following rules:
 - Sending the same connect event twice (same `session_id`) is a retry: it only refreshes the demand.
 - Power stacks are not modelled: a charger's power is considered divisible.
 
+## Edge cases
+
+- __Two vehicles plug in at the same moment__ --> no priority needed: events are applied one at a time (Unit of Work), and max-min fairness does not depend on arrival order, so both get the same share.
+- __A vehicle asks more than the station can give__ --> it gets a reduced offer, never a refusal or a queue. Its offer rises as soon as power frees up.
+- __A request drops (tapering)__ --> the whole station is reallocated in the same request, so the freed power goes to the others immediately (e.g. 40 / 300).
+- __Indivisible power stacks__ (225 kW = 3 x 75 kW) --> simplified away: a charger's power is considered divisible. Modelling it means rounding each allocation down to whole stacks, then giving the leftover stacks to the sessions that can use them.
+- __BESS reaches its 10 % floor__ --> BESS is not implemented. It would be one more supply in the allocator: when its charge reaches 10 %, its power is removed from the supply, and the next reallocation lowers the sessions to the grid capacity.
+- __A charger or connector disappears__ --> a fault (`PATCH /station/connectors/{id}` with `{"available": false}`) drops its session and frees its power. Without any signal, a heartbeat with a timeout is needed (see next steps).
+- __Zero or one charger__ --> no special case in the allocation, covered by tests (empty station, one charger, zero grid).
+
 ## Choices and Trade-off
 
 1. __Allocation policy__
@@ -134,22 +144,32 @@ The downside is the precision: a 7.4 kW AC charger has to be reported as 7 kW, a
 
 ## Next steps && Improvement
 
-1. __Phantom sessions__
+1. __Robustness__
 
-A session is only removed by a disconnect or a fault event. A heartbeat with a timeout would clear the sessions of a charger that disappears silently.
+- Decrease before increase: when reallocating, first send the lower limits, wait for the chargers to confirm, then send the higher ones. Otherwise, for a moment, the old high limit and the new high limit add up above the grid. Keep a safety margin too (e.g. allocate 95 % of the grid).
+- Out-of-order and duplicate events: with a timestamp or sequence number per connector, a late "demand 300 kW" cannot overwrite a newer "demand 40 kW". Connect and disconnect are already idempotent.
+- Restart and state recovery: in memory, a restart forgets every session while the vehicles keep charging. Durable state is needed (a repository like PostgreSQL).
+- Event history: the events are not stored, only the current state of the station. An append-only event log (connect, demand, disconnect, fault, with their resulting allocation) would allow auditing a decision ("why did this vehicle get 40 kW at 14:02?"), replaying the events to rebuild the state after a crash, and testing a new allocation policy on real traffic.
+- Phantom sessions: a session is only removed by a disconnect or a fault event. A heartbeat with a timeout would clear the sessions of a charger that disappears silently.
 
-2. __BESS (bonus)__
+2. __Scalability: one station is the natural unit__
 
-The battery would add its discharge power to the grid capacity (down to 10 % of charge), and recharge from the unused grid power.
+- Partition by station: stations are independent, so each one is a unit of work with a single writer. Scale out by spreading stations across instances, each instance owning a set of stations (lease or consistent hashing). The allocation itself is not the bottleneck: it takes microseconds for tens of connectors.
+- One lock per station, not per process: in my example the mutex covers the whole process. With several stations per process, use one lock per station, or one goroutine per station fed by a channel (actor model).
+- Persistence: PostgreSQL with a lock on the station row (`SELECT ... FOR UPDATE`).
 
-3. __Vehicle model__
+1. __Operability__
 
-The vehicle limit is folded into `requested_power_kw`. Modelling the vehicle (its max power) would make it visible to OPS.
+- Structured logs: Go's standard `log/slog`, with a request or event ID to correlate the logs.
+- Metrics (Prometheus):
+  - allocation latency
+  - grid utilisation
+  - active sessions
+  - rejected events
+  - an alert on the invariant: the total allocated power must never exceed the grid capacity
+- Health: split liveness and readiness. Readiness means "station loaded and storage reachable".
+- Tracing: OpenTelemetry, once there are several services (gateway, broker, load management).
 
-4. __Push model__
+4. __Security__
 
-Push the allocations to the chargers (OCPP) instead of letting them poll.
-
-5. __Logs__
-
-For simplicity, I used the standard go library for logs. [zerolog](https://github.com/rs/zerolog) would be more production ready.
+- Authentication: OCPP security profiles for the chargers, OAuth2 / JWT for OPS.

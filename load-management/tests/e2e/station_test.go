@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 )
@@ -171,6 +172,50 @@ func TestFaultedConnector(t *testing.T) {
 	if code, _ := call(t, "PUT", "/station/connectors/c1/session", `{"session_id": "s3", "requested_power_kw": 10}`); code != http.StatusConflict {
 		t.Fatalf("start on faulted connector: %d, want 409", code)
 	}
+}
+
+// Edge case: two vehicles plug in at the same moment. No priority is needed:
+// events are applied one at a time, and the allocation does not depend on
+// their order, so both get the same share.
+func TestSimultaneousConnect(t *testing.T) {
+	t.Cleanup(func() { disconnectAll(t) })
+
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	for i, id := range []string{"c1", "c3"} {
+		wg.Go(func() {
+			body := fmt.Sprintf(`{"session_id": "s-%s", "requested_power_kw": 300}`, id)
+			req, _ := http.NewRequest("PUT", baseURL+"/station/connectors/"+id+"/session", bytes.NewBufferString(body))
+			if res, err := http.DefaultClient.Do(req); err == nil {
+				codes[i] = res.StatusCode
+				res.Body.Close()
+			}
+		})
+	}
+	wg.Wait()
+
+	if codes[0] != http.StatusCreated || codes[1] != http.StatusCreated {
+		t.Fatalf("connect: %v, want both 201", codes)
+	}
+	expectAllocated(t, "c1", 200)
+	expectAllocated(t, "c3", 200)
+}
+
+// Edge case: a vehicle asks more than the station can give. It gets a reduced
+// offer, not a refusal, and its offer rises as soon as power frees up.
+func TestDemandAboveSupply(t *testing.T) {
+	t.Cleanup(func() { disconnectAll(t) })
+	for _, id := range []string{"c1", "c3", "c4"} {
+		call(t, "PUT", "/station/connectors/"+id+"/session", fmt.Sprintf(`{"session_id": "s-%s", "requested_power_kw": 300}`, id))
+	}
+
+	code, body := call(t, "PUT", "/station/connectors/c2/session", `{"session_id": "s-c2", "requested_power_kw": 300}`)
+	if code != http.StatusCreated || body["allocated_power_kw"].(float64) != 100 {
+		t.Fatalf("connect on a full station: %d %v, want 201 with 100 kW (400 kW / 4)", code, body)
+	}
+
+	call(t, "DELETE", "/station/connectors/c1/session", "")
+	expectAllocated(t, "c2", 134) // 400 kW / 3, the leftover kW go in station order
 }
 
 func TestHTTPErrors(t *testing.T) {
