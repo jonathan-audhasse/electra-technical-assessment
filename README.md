@@ -53,6 +53,11 @@ The server should be available through the following baseUrl: `http://localhost:
 - `DELETE /station/connectors/{id}/session` --> the vehicle disconnects
 - `GET    /swagger/index.html` --> for api docs
 
+The OpenAPI (Swagger) docs are generated in `load-management/docs/` (`swagger.json`, `swagger.yaml`, `docs.go`) by [swag](https://github.com/swaggo/swag), from the godoc annotations of the handlers. To regenerate them after changing a handler:
+```sh
+make api-docs-gen
+```
+
 Every charger event answers with the new state of its connector, including its allocated power.
 
 The station is loaded at startup from `load-management/configs/station.json` (400 kW grid, 2 chargers of 300 kW, 2 connectors each). Edit it and run `make up` again to try another station.
